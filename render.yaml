@@ -1,0 +1,51 @@
+# Render Blueprint -- free tier.
+#
+# Deploy: push this repo to GitHub, then in the Render dashboard choose
+# "New -> Blueprint" and point it at the repo. Render reads this file,
+# provisions the Postgres database and the web service, and wires
+# DATABASE_URL automatically.
+#
+# FREE-TIER CAVEATS (read before relying on this):
+#   * The web service SLEEPS after 15 min of inactivity. While asleep the
+#     background Dhan price-poll stops, so live prices go stale and the
+#     next request cold-starts (~50s). For always-on polling, upgrade the
+#     service plan to "starter".
+#   * Free Postgres is DELETED after 30 days. Back up or upgrade to a paid
+#     database before then, or you lose all data.
+#   * DHAN_ACCESS_TOKEN expires (~17h). Update it in the Render dashboard
+#     (Environment tab) when Dhan calls start returning 401. It is marked
+#     sync:false so Render never overwrites your dashboard value on deploy.
+
+databases:
+  - name: trading-db
+    plan: free
+    databaseName: trading
+    user: trading
+
+services:
+  - type: web
+    name: trading-backend
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /docs
+    envVars:
+      # Render injects the managed Postgres URL here. The backend's config
+      # normalizes the postgres:// scheme to the psycopg 3 driver.
+      - key: DATABASE_URL
+        fromDatabase:
+          name: trading-db
+          property: connectionString
+      # Generated once by Render and kept stable across deploys.
+      - key: SECRET_KEY
+        generateValue: true
+      - key: CORS_ORIGINS
+        value: "*"
+      # Set these in the Render dashboard (sync:false = not stored here).
+      - key: USE_DHAN
+        sync: false
+      - key: DHAN_CLIENT_ID
+        sync: false
+      - key: DHAN_ACCESS_TOKEN
+        sync: false
