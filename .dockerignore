@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+trading.db
+*.db
+.env
+compose.env
+*.env
+.git/
+.idea/
+.vscode/
+build.log

@@ -1,0 +1,21 @@
+# Secrets -- these hold live Dhan tokens / keys. Never commit.
+.env
+compose.env
+*.env
+!.env.example
+
+# Local database
+*.db
+trading.db
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Logs / editors
+build.log
+*.log
+.idea/
+.vscode/

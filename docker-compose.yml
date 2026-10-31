@@ -1,0 +1,38 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: trading
+      POSTGRES_PASSWORD: trading
+      POSTGRES_DB: trading
+    # Named volume -> data survives `docker compose down` and restarts.
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trading -d trading"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # Exposed only for local inspection; remove to keep Postgres internal.
+    ports:
+      - "5432:5432"
+
+  backend:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    # Non-DB config (SECRET_KEY, Dhan creds, CORS, USE_DHAN) comes from
+    # compose.env. DATABASE_URL is pinned here so Postgres is never
+    # overridden by a stray value in an env file.
+    env_file:
+      - compose.env
+    environment:
+      DATABASE_URL: postgresql+psycopg://trading:trading@db:5432/trading
+    ports:
+      - "8000:8000"
+
+volumes:
+  pgdata:
