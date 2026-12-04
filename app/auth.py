@@ -18,15 +18,18 @@ def create_token(user_id):
     exp = datetime.now(timezone.utc) + timedelta(minutes=settings.access_token_minutes)
     return jwt.encode({"sub": str(user_id), "exp": exp}, settings.secret_key, algorithm="HS256")
 
-def current_user(token=Depends(oauth2), db: Session=Depends(get_db)):
-    exc = HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authentication")
+def user_from_token(token, db: Session):
     try:
         payload = jwt.decode(token, settings.secret_key, algorithms=["HS256"])
         uid = int(payload.get("sub"))
     except (JWTError, TypeError, ValueError):
-        raise exc
-    user = db.get(User, uid)
-    if not user: raise exc
+        return None
+    return db.get(User, uid)
+
+def current_user(token=Depends(oauth2), db: Session=Depends(get_db)):
+    user = user_from_token(token, db)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authentication")
     return user
 
 def admin_user(user=Depends(current_user)):

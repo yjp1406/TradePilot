@@ -2,7 +2,7 @@ import random
 
 class DemoMarketDataProvider:
     async def get_ltp(self, symbol):
-        base = {"NIFTY":25000.0, "BANKNIFTY":56000.0, "RELIANCE":1400.0, "TCS":3200.0,
+        base = {"NIFTY":25000.0, "BANKNIFTY":56000.0, "SENSEX":80000.0, "RELIANCE":1400.0, "TCS":3200.0,
                 "INFY":1500.0, "HDFCBANK":1750.0, "ICICIBANK":1400.0}.get(symbol, 1000.0)
         return round(base + random.uniform(-5, 5), 2)
 

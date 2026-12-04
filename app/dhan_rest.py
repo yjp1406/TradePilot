@@ -31,6 +31,31 @@ UNDERLYINGS = {
     "BANKNIFTY": {"scrip": 25, "seg": "IDX_I", "lot_size": 30},
 }
 
+# Indices priced by quote only (no option chain is ingested for them).
+# Security ids are from Dhan's scrip master (EXCH_ID=BSE, SEGMENT=I).
+QUOTE_INDICES = {
+    "SENSEX": {"scrip": 51, "name": "BSE Sensex", "exchange": "BSE"},
+}
+
+
+def ensure_quote_indices(db) -> None:
+    """Create any QUOTE_INDICES instrument missing from an existing DB."""
+    for symbol, meta in QUOTE_INDICES.items():
+        inst = db.query(Instrument).filter_by(symbol=symbol).first()
+        if inst is None:
+            db.add(Instrument(
+                symbol=symbol,
+                name=meta["name"],
+                exchange=meta["exchange"],
+                asset_type="index",
+                security_id=str(meta["scrip"]),
+                last_price=0,
+                previous_close=0,
+            ))
+        elif not inst.security_id:
+            inst.security_id = str(meta["scrip"])
+    db.commit()
+
 # Dhan's public scrip master (no auth). Authoritative LOT_SIZE per contract.
 SCRIP_MASTER_URL = (
     "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
@@ -182,24 +207,26 @@ class DhanRestProvider:
             raise RuntimeError(f"Dhan optionchain failed: {data}")
         return data["data"]
 
-    async def get_equity_quotes(self, security_ids: list[int]) -> dict:
+    async def get_quotes(self, segments: dict[str, list[int]]) -> dict:
         """
-        Batch-fetch NSE equity quotes (LTP + OHLC/prev-close) for the given
-        security ids. Returns {security_id_str: {"last_price", "ohlc", ...}}.
+        Batch-fetch quotes (LTP + OHLC/prev-close) for several segments in
+        one call, e.g. {"NSE_EQ": [2885], "IDX_I": [51]}. Returns
+        {segment: {security_id_str: {"last_price", "ohlc", ...}}}.
         """
-        if not security_ids:
+        segments = {seg: ids for seg, ids in segments.items() if ids}
+        if not segments:
             return {}
         async with httpx.AsyncClient(timeout=20) as client:
             r = await client.post(
                 f"{DHAN_API}/marketfeed/quote",
                 headers=self._headers(),
-                json={"NSE_EQ": security_ids},
+                json=segments,
             )
         r.raise_for_status()
         data = r.json()
         if data.get("status") != "success":
             raise RuntimeError(f"Dhan quote failed: {data}")
-        return data.get("data", {}).get("NSE_EQ", {})
+        return data.get("data", {})
 
     async def get_margin(
         self,
@@ -330,6 +357,7 @@ async def ingest_underlying(
     provider: DhanRestProvider,
     symbol: str,
     max_expiries: int = 1,
+    is_live=None,
 ) -> bool:
     """
     Pull Dhan snapshots for one underlying and upsert the index LTP plus
@@ -350,6 +378,9 @@ async def ingest_underlying(
     if not expiries:
         return False
 
+    def live(segment, security_id):
+        return bool(is_live and is_live(segment, security_id))
+
     ingested_any = False
     for idx, expiry in enumerate(expiries[:max_expiries]):
         # Dhan's option-chain endpoint is rate-limited to ~1 request / 3s.
@@ -366,73 +397,93 @@ async def ingest_underlying(
         underlying = _upsert_instrument(
             db, symbol, symbol, "index", meta["scrip"]
         )
-        underlying.previous_close = underlying.last_price or spot
-        underlying.last_price = spot
+        if not live(meta["seg"], meta["scrip"]):
+            underlying.previous_close = underlying.last_price or spot
+            underlying.last_price = spot
 
+        legs = []
         for strike in _select_strikes(oc, spot, settings.dhan_strikes_each_side):
             key = next(
                 (k for k in oc.keys() if float(k) == strike), None
             )
             if key is None:
                 continue
-            node = oc[key]
-
             for ot in ("ce", "pe"):
-                leg = node.get(ot)
-                if not leg or not leg.get("security_id"):
-                    continue
+                leg = oc[key].get(ot)
+                if leg and leg.get("security_id"):
+                    option_type = ot.upper()
+                    legs.append((
+                        strike,
+                        option_type,
+                        f"{symbol}-{expiry}-{int(strike)}-{option_type}",
+                        leg,
+                    ))
 
-                option_type = ot.upper()
-                opt_symbol = (
-                    f"{symbol}-{expiry}-{int(strike)}-{option_type}"
+        symbols = [opt_symbol for _, _, opt_symbol, _ in legs]
+        insts = {
+            i.symbol: i
+            for i in db.query(Instrument).filter(Instrument.symbol.in_(symbols)).all()
+        } if symbols else {}
+        new_insts = []
+        for strike, option_type, opt_symbol, leg in legs:
+            if opt_symbol not in insts:
+                inst = Instrument(
+                    symbol=opt_symbol,
+                    name=f"{symbol} {int(strike)} {option_type}",
+                    exchange="NSE",
+                    asset_type="option",
+                    security_id=str(leg.get("security_id")),
                 )
-                greeks = leg.get("greeks", {}) or {}
+                db.add(inst)
+                insts[opt_symbol] = inst
+                new_insts.append(inst)
+        if new_insts:
+            db.flush()
+        contracts = {
+            c.instrument_id: c
+            for c in db.query(OptionContract).filter(
+                OptionContract.instrument_id.in_([i.id for i in insts.values()])
+            ).all()
+        } if insts else {}
 
-                inst = _upsert_instrument(
-                    db,
-                    opt_symbol,
-                    f"{symbol} {int(strike)} {option_type}",
-                    "option",
-                    leg.get("security_id"),
-                )
+        for strike, option_type, opt_symbol, leg in legs:
+            greeks = leg.get("greeks", {}) or {}
+            inst = insts[opt_symbol]
+            if not live("NSE_FNO", leg.get("security_id")):
                 inst.previous_close = float(
                     leg.get("previous_close_price") or inst.last_price or 0
                 )
                 inst.last_price = float(leg.get("last_price") or 0)
 
-                oc_row = (
-                    db.query(OptionContract)
-                    .filter_by(instrument_id=inst.id)
-                    .first()
+            oc_row = contracts.get(inst.id)
+            if not oc_row:
+                oc_row = OptionContract(
+                    instrument_id=inst.id,
+                    underlying_instrument_id=underlying.id,
+                    expiry=expiry,
+                    strike=float(strike),
+                    option_type=option_type,
+                    lot_size=lot_size,
                 )
-                if not oc_row:
-                    oc_row = OptionContract(
-                        instrument_id=inst.id,
-                        underlying_instrument_id=underlying.id,
-                        expiry=expiry,
-                        strike=float(strike),
-                        option_type=option_type,
-                        lot_size=lot_size,
-                    )
-                    db.add(oc_row)
-                else:
-                    # Keep lot size in sync if the exchange revised it.
-                    oc_row.lot_size = lot_size
+                db.add(oc_row)
+            else:
+                # Keep lot size in sync if the exchange revised it.
+                oc_row.lot_size = lot_size
 
-                oc_row.implied_volatility = float(
-                    leg.get("implied_volatility") or 0
-                )
-                oc_row.delta = float(greeks.get("delta") or 0)
-                oc_row.gamma = float(greeks.get("gamma") or 0)
-                oc_row.theta = float(greeks.get("theta") or 0)
-                oc_row.vega = float(greeks.get("vega") or 0)
-                oc_row.oi = int(leg.get("oi") or 0)
-                oc_row.previous_oi = int(leg.get("previous_oi") or 0)
-                oc_row.volume = int(leg.get("volume") or 0)
-                oc_row.top_bid_price = float(leg.get("top_bid_price") or 0)
-                oc_row.top_ask_price = float(leg.get("top_ask_price") or 0)
-                oc_row.top_bid_quantity = int(leg.get("top_bid_quantity") or 0)
-                oc_row.top_ask_quantity = int(leg.get("top_ask_quantity") or 0)
+            oc_row.implied_volatility = float(
+                leg.get("implied_volatility") or 0
+            )
+            oc_row.delta = float(greeks.get("delta") or 0)
+            oc_row.gamma = float(greeks.get("gamma") or 0)
+            oc_row.theta = float(greeks.get("theta") or 0)
+            oc_row.vega = float(greeks.get("vega") or 0)
+            oc_row.oi = int(leg.get("oi") or 0)
+            oc_row.previous_oi = int(leg.get("previous_oi") or 0)
+            oc_row.volume = int(leg.get("volume") or 0)
+            oc_row.top_bid_price = float(leg.get("top_bid_price") or 0)
+            oc_row.top_ask_price = float(leg.get("top_ask_price") or 0)
+            oc_row.top_bid_quantity = int(leg.get("top_bid_quantity") or 0)
+            oc_row.top_ask_quantity = int(leg.get("top_ask_quantity") or 0)
 
         ingested_any = True
 
@@ -490,25 +541,41 @@ async def ingest_equities(db, provider: DhanRestProvider) -> bool:
     equities = (
         db.query(Instrument).filter_by(asset_type="equity").all()
     )
-    if not equities:
+    indices = (
+        db.query(Instrument)
+        .filter(Instrument.symbol.in_(list(QUOTE_INDICES)))
+        .all()
+    )
+    if not equities and not indices:
         return False
 
-    symbols = [e.symbol for e in equities]
-    sid_map = await fetch_equity_security_ids(symbols)
-    if not sid_map:
+    sid_map = await fetch_equity_security_ids([e.symbol for e in equities])
+    if equities and not sid_map:
         logger.warning("No Dhan equity security ids resolved")
+
+    targets = [
+        (inst, "NSE_EQ", sid_map[inst.symbol.upper()])
+        for inst in equities
+        if inst.symbol.upper() in sid_map
+    ] + [
+        (inst, "IDX_I", QUOTE_INDICES[inst.symbol]["scrip"])
+        for inst in indices
+    ]
+    if not targets:
         return False
 
-    quotes = await provider.get_equity_quotes(sorted(set(sid_map.values())))
+    segments: dict[str, list[int]] = {}
+    for _, seg, sid in targets:
+        segments.setdefault(seg, []).append(sid)
+    quotes = await provider.get_quotes(
+        {seg: sorted(set(ids)) for seg, ids in segments.items()}
+    )
     if not quotes:
         return False
 
     updated = False
-    for inst in equities:
-        sid = sid_map.get(inst.symbol.upper())
-        if sid is None:
-            continue
-        q = quotes.get(str(sid))
+    for inst, seg, sid in targets:
+        q = quotes.get(seg, {}).get(str(sid))
         if not q:
             continue
         ltp = float(q.get("last_price") or 0)
@@ -523,5 +590,5 @@ async def ingest_equities(db, provider: DhanRestProvider) -> bool:
 
     if updated:
         db.commit()
-        logger.info("Dhan equity quotes ingested for %d symbols", len(equities))
+        logger.info("Dhan quotes ingested for %d instruments", len(targets))
     return updated

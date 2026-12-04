@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     # Dhan option-chain REST is rate-limited (~1 request / 3s). The poller
     # sleeps this many seconds between snapshots.
     dhan_poll_seconds: int = 8
+    # While the WebSocket feed is delivering ticks, LTPs come from the feed
+    # and the chain snapshot only refreshes greeks / OI / IV.
+    dhan_chain_seconds_when_live: int = 30
     # ATM +/- this many strikes are ingested from the Dhan chain.
     dhan_strikes_each_side: int = 15
     # How many nearest expiries to ingest, so the chain's expiry selector

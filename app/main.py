@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -44,6 +45,7 @@ from .auth import (
     create_token,
     current_user,
     admin_user,
+    user_from_token,
 )
 
 from .trading import (
@@ -57,7 +59,6 @@ from .trading import (
 
 from .market_data import (
     DemoMarketDataProvider,
-    broadcaster,
 )
 
 from .option_data import (
@@ -66,12 +67,14 @@ from .option_data import (
 
 from .dhan_rest import (
     DhanRestProvider,
+    ensure_quote_indices,
     ingest_underlying,
     ingest_equities,
 )
 
 from .market_hours import is_market_open, today_ist
 from .charges import compute_charges
+from .tick_feed import tick_hub
 
 
 # Create all database tables.
@@ -92,26 +95,26 @@ async def lifespan(app: FastAPI):
     # closed markets, so the WS service is opt-in (DHAN_WEBSOCKET=1) to
     # avoid hammering Dhan's socket when it would be silent anyway.
     import os
-    ws_enabled = settings.use_dhan and os.getenv("DHAN_WEBSOCKET") == "1"
+    feed_enabled = (
+        settings.use_dhan
+        and bool(settings.dhan_client_id and settings.dhan_access_token)
+        and os.getenv("DHAN_WEBSOCKET", "1") != "0"
+    )
 
-    if ws_enabled:
-        print("Starting Dhan live WebSocket service...")
-        try:
-            await live_market.start_service()
-            print("Live market service started.")
-        except Exception as exc:
-            print(f"Live WebSocket unavailable: {exc}")
+    db = SessionLocal()
+    try:
+        ensure_quote_indices(db)
+    finally:
+        db.close()
+
+    tick_hub.start(with_dhan_feed=feed_enabled)
 
     price_task = asyncio.create_task(price_loop())
 
     yield
 
     price_task.cancel()
-
-    if ws_enabled:
-        print("Stopping live market service...")
-        await live_market.stop_service()
-        print("Live market service stopped.")
+    await tick_hub.stop()
 
 app = FastAPI(
     title=settings.app_name,
@@ -1444,19 +1447,43 @@ def admin_orders(
 @app.websocket("/ws/prices")
 async def ws_prices(
     ws: WebSocket,
+    token: str | None = None,
 ):
 
-    await broadcaster.connect(ws)
+    db = SessionLocal()
+    try:
+        user = user_from_token(token, db) if token else None
+    finally:
+        db.close()
+
+    if not user:
+        await ws.close(code=1008)
+        return
+
+    await ws.accept()
+    await tick_hub.add_client(ws)
 
     try:
 
         while True:
 
-            await ws.receive_text()
+            message = await ws.receive_text()
+
+            try:
+                data = json.loads(message)
+            except ValueError:
+                continue
+
+            if isinstance(data, dict) and isinstance(data.get("ids"), list):
+                await tick_hub.set_client_filter(ws, data["ids"][:2000])
 
     except WebSocketDisconnect:
 
-        broadcaster.disconnect(ws)
+        pass
+
+    finally:
+
+        tick_hub.remove_client(ws)
 
 
 # ============================================================
@@ -1501,12 +1528,21 @@ async def price_loop():
             # last session's close) and then stop — the values don't
             # change off-hours, so there's nothing new to fetch.
             # ----------------------------------------------------
-            dhan_active = False
+            # With Dhan configured, prices only ever come from Dhan. If a
+            # call fails (e.g. an expired token) the last real price stays
+            # frozen rather than being replaced by demo jitter.
+            dhan_active = dhan_rest.enabled
 
             if dhan_rest.enabled:
                 now = asyncio.get_event_loop().time()
                 never_polled = last_dhan_poll == 0.0
-                due = now - last_dhan_poll >= settings.dhan_poll_seconds
+                feed_live = tick_hub.feed_live
+                interval = (
+                    settings.dhan_chain_seconds_when_live
+                    if feed_live
+                    else settings.dhan_poll_seconds
+                )
+                due = now - last_dhan_poll >= interval
                 if (market_open and due) or never_polled:
                     last_dhan_poll = now
                     for i, symbol in enumerate(("NIFTY", "BANKNIFTY")):
@@ -1520,6 +1556,7 @@ async def price_loop():
                                 dhan_rest,
                                 symbol,
                                 max_expiries=settings.dhan_expiries,
+                                is_live=tick_hub.is_live,
                             )
                             dhan_active = True
                         except Exception as exc:
@@ -1533,7 +1570,7 @@ async def price_loop():
                 # Equities use a single batched quote call (its own, higher
                 # rate limit), so refresh them every cycle while the market
                 # is open, and once at startup to pull the last close.
-                if market_open or never_polled:
+                if (market_open and not feed_live) or never_polled:
                     try:
                         await ingest_equities(db, dhan_rest)
                         dhan_active = True
@@ -1558,8 +1595,7 @@ async def price_loop():
 
                 # Freeze prices when the market is closed, or when Dhan
                 # owns this instrument's price (indices + equities are both
-                # pulled from Dhan when it's active). Re-publish the last
-                # value so clients still get a tick without demo jitter.
+                # pulled from Dhan when it's active).
                 frozen = (
                     not market_open
                     or (
@@ -1568,18 +1604,6 @@ async def price_loop():
                     )
                 )
                 if frozen:
-                    await broadcaster.publish(
-                        {
-                            "instrument_id": instrument.id,
-                            "symbol": instrument.symbol,
-                            "ltp": instrument.last_price,
-                            "updated_at": (
-                                instrument.updated_at.isoformat()
-                                if instrument.updated_at
-                                else None
-                            ),
-                        }
-                    )
                     continue
 
                 try:
@@ -1592,19 +1616,6 @@ async def price_loop():
 
                     instrument.updated_at = (
                         datetime.utcnow()
-                    )
-
-                    await broadcaster.publish(
-                        {
-                            "instrument_id": instrument.id,
-
-                            "symbol": instrument.symbol,
-
-                            "ltp": instrument.last_price,
-
-                            "updated_at":
-                                instrument.updated_at.isoformat(),
-                        }
                     )
 
                 except Exception:
@@ -1621,6 +1632,11 @@ async def price_loop():
             match_pending_orders(db)
 
             db.commit()
+
+            # Hand prices written by the REST snapshot / demo paths to the
+            # tick hub, and register any newly ingested option contracts
+            # so the Dhan feed subscribes to them.
+            tick_hub.sync_from_db(db)
 
         finally:
 
