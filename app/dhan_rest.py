@@ -27,9 +27,15 @@ DHAN_API = "https://api.dhan.co/v2"
 # scrip master (see fetch_lot_sizes) so they stay correct across NSE
 # revisions; the values here are only a fallback if that fetch fails.
 UNDERLYINGS = {
-    "NIFTY": {"scrip": 13, "seg": "IDX_I", "lot_size": 65},
-    "BANKNIFTY": {"scrip": 25, "seg": "IDX_I", "lot_size": 30},
+    "NIFTY": {"scrip": 13, "seg": "IDX_I", "lot_size": 65, "exchange": "NSE", "fno_seg": "NSE_FNO"},
+    "BANKNIFTY": {"scrip": 25, "seg": "IDX_I", "lot_size": 30, "exchange": "NSE", "fno_seg": "NSE_FNO"},
+    "SENSEX": {"scrip": 51, "seg": "IDX_I", "lot_size": 20, "exchange": "BSE", "fno_seg": "BSE_FNO"},
 }
+
+
+def fno_segment(exchange: str | None) -> str:
+    """Dhan exchange segment for an option contract listed on `exchange`."""
+    return "BSE_FNO" if (exchange or "").upper() == "BSE" else "NSE_FNO"
 
 # Indices priced by quote only (no option chain is ingested for them).
 # Security ids are from Dhan's scrip master (EXCH_ID=BSE, SEGMENT=I).
@@ -61,8 +67,10 @@ SCRIP_MASTER_URL = (
     "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
 )
 
-# Resolved lot sizes cache: {"NIFTY": 65, ...}. Populated on first use.
-_lot_size_cache: dict[str, int] = {}
+# Resolved option lot sizes per expiry: {"SENSEX": {"2026-12-31": 20, ...}}.
+# The exchange can revise a lot size for later expiries only, so one
+# underlying can carry different lot sizes at the same time.
+_lot_size_cache: dict[str, dict[str, int]] = {}
 
 # Resolved NSE equity security ids: {"RELIANCE": 2885, ...}. First-use cache.
 _equity_sid_cache: dict[str, int] = {}
@@ -119,42 +127,67 @@ async def fetch_equity_security_ids(symbols: list[str]) -> dict[str, int]:
     return {s: _equity_sid_cache[s] for s in wanted if s in _equity_sid_cache}
 
 
-async def fetch_lot_sizes() -> dict[str, int]:
+def parse_lot_sizes(text: str) -> dict[str, dict[str, int]]:
+    """Index-option lot sizes per (underlying, expiry) from scrip-master CSV."""
+    import csv
+    import io
+
+    result: dict[str, dict[str, int]] = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        us = (row.get("UNDERLYING_SYMBOL") or "").strip().upper()
+        meta = UNDERLYINGS.get(us)
+        if meta is None:
+            continue
+        if (row.get("INSTRUMENT") or "").strip().upper() != "OPTIDX":
+            continue
+        if (row.get("EXCH_ID") or "").strip().upper() != meta["exchange"]:
+            continue
+        expiry = (row.get("SM_EXPIRY_DATE") or "").strip()[:10]
+        lot = row.get("LOT_SIZE")
+        if not expiry or not lot:
+            continue
+        try:
+            result.setdefault(us, {}).setdefault(expiry, int(float(lot)))
+        except ValueError:
+            continue
+    return result
+
+
+async def fetch_lot_sizes() -> dict[str, dict[str, int]]:
     """
-    Read the current NIFTY/BANKNIFTY option lot sizes from Dhan's public
-    scrip master. Cached after the first successful fetch. Falls back to the
-    UNDERLYINGS defaults on any failure so ingestion never blocks on it.
+    Read index-option lot sizes per expiry from Dhan's public scrip master.
+    Cached after the first successful fetch. Callers fall back to the
+    UNDERLYINGS defaults for any expiry missing here.
     """
 
     if _lot_size_cache:
         return _lot_size_cache
 
-    import csv
-    import io
-
-    result: dict[str, int] = {}
     text = await _load_scrip_master()
     if text:
         try:
-            reader = csv.DictReader(io.StringIO(text))
-            for row in reader:
-                us = (row.get("UNDERLYING_SYMBOL") or "").strip().upper()
-                itype = (row.get("INSTRUMENT") or "").strip().upper()
-                if us in UNDERLYINGS and "OPT" in itype:
-                    lot = row.get("LOT_SIZE")
-                    if lot and us not in result:
-                        result[us] = int(float(lot))
+            result = parse_lot_sizes(text)
             if result:
                 _lot_size_cache.update(result)
-                logger.info("Dhan lot sizes resolved: %s", result)
+                logger.info(
+                    "Dhan lot sizes resolved: %s",
+                    {s: sorted(set(v.values())) for s, v in result.items()},
+                )
         except Exception as exc:
             logger.warning("Could not parse Dhan scrip master lots: %s", exc)
 
-    # Fill any gaps with the fallback defaults.
-    for sym, meta in UNDERLYINGS.items():
-        _lot_size_cache.setdefault(sym, meta["lot_size"])
-
     return _lot_size_cache
+
+
+def lot_size_for(lots: dict[str, dict[str, int]], symbol: str, expiry: str) -> int:
+    by_expiry = lots.get(symbol) or {}
+    if expiry in by_expiry:
+        return by_expiry[expiry]
+    if by_expiry:
+        # An expiry the cached master does not list yet: use the lot of the
+        # latest expiry it does list, since revisions apply going forward.
+        return by_expiry[max(by_expiry)]
+    return UNDERLYINGS[symbol]["lot_size"]
 
 
 class DhanRestProvider:
@@ -281,7 +314,7 @@ class DhanRestProvider:
 
         scrip_list = [
             {
-                "exchangeSegment": "NSE_FNO",
+                "exchangeSegment": leg.get("segment", "NSE_FNO"),
                 "transactionType": leg["side"].upper(),
                 "quantity": int(leg["qty"]),
                 "productType": "MARGIN",
@@ -372,7 +405,6 @@ async def ingest_underlying(
         return False
 
     lot_sizes = await fetch_lot_sizes()
-    lot_size = lot_sizes.get(symbol, meta["lot_size"])
 
     expiries = await provider.get_expiries(meta["scrip"], meta["seg"])
     if not expiries:
@@ -392,6 +424,8 @@ async def ingest_underlying(
         oc = chain.get("oc", {})
         if not oc or spot <= 0:
             continue
+
+        lot_size = lot_size_for(lot_sizes, symbol, expiry)
 
         # Update the underlying index instrument.
         underlying = _upsert_instrument(
@@ -430,7 +464,7 @@ async def ingest_underlying(
                 inst = Instrument(
                     symbol=opt_symbol,
                     name=f"{symbol} {int(strike)} {option_type}",
-                    exchange="NSE",
+                    exchange=meta["exchange"],
                     asset_type="option",
                     security_id=str(leg.get("security_id")),
                 )
@@ -449,7 +483,7 @@ async def ingest_underlying(
         for strike, option_type, opt_symbol, leg in legs:
             greeks = leg.get("greeks", {}) or {}
             inst = insts[opt_symbol]
-            if not live("NSE_FNO", leg.get("security_id")):
+            if not live(meta["fno_seg"], leg.get("security_id")):
                 inst.previous_close = float(
                     leg.get("previous_close_price") or inst.last_price or 0
                 )
