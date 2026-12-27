@@ -33,8 +33,18 @@ RESUBSCRIBE_SECONDS = 30.0
 SEND_TIMEOUT_SECONDS = 2.0
 LIVE_WINDOW_SECONDS = 20.0
 
-SEGMENT_BY_ASSET = {"index": "IDX_I", "equity": "NSE_EQ", "option": "NSE_FNO"}
-SEGMENT_BY_CODE = {0: "IDX_I", 1: "NSE_EQ", 2: "NSE_FNO"}
+SEGMENT_BY_CODE = {0: "IDX_I", 1: "NSE_EQ", 2: "NSE_FNO", 4: "BSE_EQ", 8: "BSE_FNO"}
+
+
+def feed_segment(asset_type: str | None, exchange: str | None) -> str | None:
+    bse = (exchange or "").upper() == "BSE"
+    if asset_type == "index":
+        return "IDX_I"
+    if asset_type == "equity":
+        return "BSE_EQ" if bse else "NSE_EQ"
+    if asset_type == "option":
+        return "BSE_FNO" if bse else "NSE_FNO"
+    return None
 
 REQ_SUBSCRIBE_TICKER = 15
 MAX_PER_SUBSCRIBE = 100
@@ -121,13 +131,14 @@ class TickHub:
         rows = db.query(
             Instrument.id,
             Instrument.asset_type,
+            Instrument.exchange,
             Instrument.security_id,
             Instrument.last_price,
             Instrument.previous_close,
         ).all()
         now = time.monotonic()
-        for iid, asset_type, security_id, last_price, previous_close in rows:
-            segment = SEGMENT_BY_ASSET.get(asset_type)
+        for iid, asset_type, exchange, security_id, last_price, previous_close in rows:
+            segment = feed_segment(asset_type, exchange)
             if segment and security_id:
                 try:
                     self.key_to_id[(segment, int(security_id))] = iid
