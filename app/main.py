@@ -67,7 +67,9 @@ from .option_data import (
 
 from .dhan_rest import (
     DhanRestProvider,
+    UNDERLYINGS,
     ensure_quote_indices,
+    fno_segment,
     ingest_underlying,
     ingest_equities,
 )
@@ -740,7 +742,8 @@ async def _resolve_entry_margin(db, instrument, side, qty, price):
 
     if instrument.security_id and _margin_provider.enabled:
         m = await _margin_provider.get_margin(
-            instrument.security_id, "SELL", qty, price
+            instrument.security_id, "SELL", qty, price,
+            segment=fno_segment(instrument.exchange),
         )
         if m > 0:
             return m
@@ -1117,6 +1120,7 @@ async def basket_preview(
             basket_legs.append(
                 {
                     "security_id": inst.security_id,
+                    "segment": fno_segment(inst.exchange),
                     "side": side,
                     "qty": qty,
                     "price": price,
@@ -1545,8 +1549,8 @@ async def price_loop():
                 due = now - last_dhan_poll >= interval
                 if (market_open and due) or never_polled:
                     last_dhan_poll = now
-                    for i, symbol in enumerate(("NIFTY", "BANKNIFTY")):
-                        # Space the two underlyings' chain calls apart to
+                    for i, symbol in enumerate(UNDERLYINGS):
+                        # Space the underlyings' chain calls apart to
                         # respect Dhan's ~1 request / 3s option-chain limit.
                         if i > 0:
                             await asyncio.sleep(3.2)
