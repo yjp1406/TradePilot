@@ -32,10 +32,46 @@ UNDERLYINGS = {
     "SENSEX": {"scrip": 51, "seg": "IDX_I", "lot_size": 20, "exchange": "BSE", "fno_seg": "BSE_FNO"},
 }
 
+# MCX commodities. Their options are options on futures, and the list row
+# shows the near-month futures price (MCX has no spot price). The chain
+# scrip is resolved at runtime from the scrip master (see
+# resolve_commodities), so "scrip" is None here.
+#
+# Dhan's scrip master lists every MCX LOT_SIZE as 1 (quantity in lots), so
+# "lot_size" here is the rupee multiplier instead: how many quoted price
+# units one lot holds. P&L = price change x quantity then comes out in
+# rupees, and the app's quantity for one lot equals this number.
+#   GOLD     1 kg lot,        quoted per 10 g   -> 100
+#   GOLDM    100 g lot,       quoted per 10 g   -> 10
+#   SILVER   30 kg lot,       quoted per 1 kg   -> 30
+#   CRUDEOIL 100 barrel lot,  quoted per barrel -> 100
+COMMODITIES = {
+    "GOLD": {"name": "Gold", "lot_size": 100},
+    "GOLDM": {"name": "Gold Mini", "lot_size": 10},
+    "SILVER": {"name": "Silver", "lot_size": 30},
+    "CRUDEOIL": {"name": "Crude Oil", "lot_size": 100},
+}
+COMMODITY_EXPIRIES = 2
+
+for _symbol, _meta in COMMODITIES.items():
+    UNDERLYINGS[_symbol] = {
+        "scrip": None,
+        "seg": "MCX_COMM",
+        "lot_size": _meta["lot_size"],
+        "exchange": "MCX",
+        "fno_seg": "MCX_COMM",
+        "commodity": True,
+    }
+
 
 def fno_segment(exchange: str | None) -> str:
     """Dhan exchange segment for an option contract listed on `exchange`."""
-    return "BSE_FNO" if (exchange or "").upper() == "BSE" else "NSE_FNO"
+    exchange = (exchange or "").upper()
+    if exchange == "BSE":
+        return "BSE_FNO"
+    if exchange == "MCX":
+        return "MCX_COMM"
+    return "NSE_FNO"
 
 # Indices priced by quote only (no option chain is ingested for them).
 # Security ids are from Dhan's scrip master (EXCH_ID=BSE, SEGMENT=I).
@@ -45,7 +81,9 @@ QUOTE_INDICES = {
 
 
 def ensure_quote_indices(db) -> None:
-    """Create any QUOTE_INDICES instrument missing from an existing DB."""
+    """Create any QUOTE_INDICES or COMMODITIES instrument missing from an
+    existing DB. Commodity security ids are filled in by
+    resolve_commodities once the scrip master is read."""
     for symbol, meta in QUOTE_INDICES.items():
         inst = db.query(Instrument).filter_by(symbol=symbol).first()
         if inst is None:
@@ -60,7 +98,104 @@ def ensure_quote_indices(db) -> None:
             ))
         elif not inst.security_id:
             inst.security_id = str(meta["scrip"])
+    for symbol, meta in COMMODITIES.items():
+        if db.query(Instrument).filter_by(symbol=symbol).first() is None:
+            db.add(Instrument(
+                symbol=symbol,
+                name=meta["name"],
+                exchange="MCX",
+                asset_type="commodity",
+                last_price=0,
+                previous_close=0,
+            ))
     db.commit()
+
+
+# Resolved MCX data: {"GOLD": {"future_id": 559933, "future_expiry":
+# "2027-02-05", "option_underlying_id": 114}}. Refreshed once the cached
+# near-month future has expired.
+_commodity_cache: dict[str, dict] = {}
+
+_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+           "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+
+def parse_commodities(text: str, today: str) -> dict[str, dict]:
+    """Near-month (unexpired) future and the options' underlying id for each
+    COMMODITIES symbol, from scrip-master CSV text."""
+    import csv
+    import io
+
+    futures: dict[str, tuple[str, int]] = {}
+    option_underlying: dict[str, int] = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        if (row.get("EXCH_ID") or "").strip() != "MCX":
+            continue
+        symbol = (row.get("UNDERLYING_SYMBOL") or "").strip().upper()
+        if symbol not in COMMODITIES:
+            continue
+        instrument = (row.get("INSTRUMENT") or "").strip().upper()
+        expiry = (row.get("SM_EXPIRY_DATE") or "").strip()[:10]
+        try:
+            if instrument == "FUTCOM" and expiry >= today:
+                sid = int(row.get("SECURITY_ID"))
+                if symbol not in futures or expiry < futures[symbol][0]:
+                    futures[symbol] = (expiry, sid)
+            elif instrument == "OPTFUT" and symbol not in option_underlying:
+                option_underlying[symbol] = int(row.get("UNDERLYING_SECURITY_ID"))
+        except (TypeError, ValueError):
+            continue
+    return {
+        symbol: {
+            "future_id": sid,
+            "future_expiry": expiry,
+            "option_underlying_id": option_underlying.get(symbol),
+        }
+        for symbol, (expiry, sid) in futures.items()
+    }
+
+
+async def resolve_commodities(db) -> dict[str, dict]:
+    """Point each commodity row at its near-month future, rolling to the
+    next contract once the cached one has expired."""
+    today = today_ist()
+    stale = [
+        s for s in COMMODITIES
+        if s not in _commodity_cache
+        or _commodity_cache[s]["future_expiry"] < today
+    ]
+    if stale:
+        text = await _load_scrip_master()
+        if text:
+            _commodity_cache.update(parse_commodities(text, today))
+
+    for symbol in COMMODITIES:
+        info = _commodity_cache.get(symbol)
+        inst = db.query(Instrument).filter_by(symbol=symbol).first()
+        if not info or inst is None:
+            continue
+        sid = str(info["future_id"])
+        if inst.security_id != sid:
+            month = _MONTHS[int(info["future_expiry"][5:7]) - 1]
+            inst.security_id = sid
+            inst.name = f"{COMMODITIES[symbol]['name']} ({month} futures)"
+            logger.info("%s now tracks future %s (expiry %s)",
+                        symbol, sid, info["future_expiry"])
+    db.commit()
+    return _commodity_cache
+
+
+def chain_scrip_candidates(symbol: str) -> list[int]:
+    """Underlying ids to try for a commodity's option chain. Dhan does not
+    document which id MCX needs, so try the options' own underlying id from
+    the scrip master, then the near-month future."""
+    info = _commodity_cache.get(symbol) or {}
+    ids = [info.get("option_underlying_id"), info.get("future_id")]
+    return [i for i in dict.fromkeys(ids) if i]
+
+
+# The candidate that returned expiries, per commodity, once one has worked.
+_chain_scrip: dict[str, int] = {}
 
 # Dhan's public scrip master (no auth). Authoritative LOT_SIZE per contract.
 SCRIP_MASTER_URL = (
@@ -385,6 +520,32 @@ def _upsert_instrument(db, symbol: str, name: str, asset_type: str, security_id)
     return inst
 
 
+async def _commodity_expiries(provider, symbol):
+    """(scrip, expiries) for a commodity's option chain, trying each
+    candidate underlying id until Dhan returns expiries for one."""
+    known = _chain_scrip.get(symbol)
+    candidates = [known] if known else chain_scrip_candidates(symbol)
+    for idx, scrip in enumerate(candidates):
+        if idx > 0:
+            await asyncio.sleep(3.2)
+        try:
+            expiries = await provider.get_expiries(scrip, "MCX_COMM")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (401, 429) or exc.response.status_code >= 500:
+                raise
+            expiries = []
+        except RuntimeError:
+            expiries = []
+        if expiries:
+            if known is None:
+                _chain_scrip[symbol] = scrip
+                logger.info("%s option chain uses underlying id %s", symbol, scrip)
+            return scrip, expiries
+    if known is not None:
+        _chain_scrip.pop(symbol, None)
+    return None, []
+
+
 async def ingest_underlying(
     db,
     provider: DhanRestProvider,
@@ -406,7 +567,12 @@ async def ingest_underlying(
 
     lot_sizes = await fetch_lot_sizes()
 
-    expiries = await provider.get_expiries(meta["scrip"], meta["seg"])
+    commodity = meta.get("commodity", False)
+    if commodity:
+        scrip, expiries = await _commodity_expiries(provider, symbol)
+    else:
+        scrip = meta["scrip"]
+        expiries = await provider.get_expiries(scrip, meta["seg"])
     if not expiries:
         return False
 
@@ -419,7 +585,7 @@ async def ingest_underlying(
         # Space out successive chain calls to stay under that ceiling.
         if idx > 0:
             await asyncio.sleep(3.2)
-        chain = await provider.get_chain(meta["scrip"], meta["seg"], expiry)
+        chain = await provider.get_chain(scrip, meta["seg"], expiry)
         spot = float(chain.get("last_price") or 0)
         oc = chain.get("oc", {})
         if not oc or spot <= 0:
@@ -427,11 +593,13 @@ async def ingest_underlying(
 
         lot_size = lot_size_for(lot_sizes, symbol, expiry)
 
-        # Update the underlying index instrument.
+        # Update the underlying index instrument. A commodity row keeps
+        # the near-month futures price from its quote; each option expiry's
+        # chain reports the price of the future that expiry is written on.
         underlying = _upsert_instrument(
             db, symbol, symbol, "index", meta["scrip"]
         )
-        if not live(meta["seg"], meta["scrip"]):
+        if not commodity and not live(meta["seg"], meta["scrip"]):
             underlying.previous_close = underlying.last_price or spot
             underlying.last_price = spot
 
@@ -580,7 +748,11 @@ async def ingest_equities(db, provider: DhanRestProvider) -> bool:
         .filter(Instrument.symbol.in_(list(QUOTE_INDICES)))
         .all()
     )
-    if not equities and not indices:
+    commodities = [
+        inst for inst in db.query(Instrument).filter_by(asset_type="commodity").all()
+        if inst.security_id
+    ]
+    if not equities and not indices and not commodities:
         return False
 
     sid_map = await fetch_equity_security_ids([e.symbol for e in equities])
@@ -594,6 +766,9 @@ async def ingest_equities(db, provider: DhanRestProvider) -> bool:
     ] + [
         (inst, "IDX_I", QUOTE_INDICES[inst.symbol]["scrip"])
         for inst in indices
+    ] + [
+        (inst, "MCX_COMM", int(inst.security_id))
+        for inst in commodities
     ]
     if not targets:
         return False
