@@ -54,6 +54,7 @@ from .trading import (
     match_pending_orders,
     close_all_positions,
     execute_basket,
+    open_positions_in_session,
     portfolio_summary,
 )
 
@@ -66,15 +67,23 @@ from .option_data import (
 )
 
 from .dhan_rest import (
+    COMMODITY_EXPIRIES,
     DhanRestProvider,
     UNDERLYINGS,
     ensure_quote_indices,
+    resolve_commodities,
     fno_segment,
     ingest_underlying,
     ingest_equities,
 )
 
-from .market_hours import is_market_open, today_ist
+from .market_hours import (
+    SESSION_EQUITY,
+    SESSIONS,
+    is_session_open,
+    session_for,
+    today_ist,
+)
 from .charges import compute_charges
 from .tick_feed import tick_hub
 
@@ -1498,7 +1507,6 @@ async def price_loop():
 
     dhan_rest = DhanRestProvider()
     last_dhan_poll = 0.0
-    prev_market_open = None
 
     while True:
 
@@ -1506,21 +1514,15 @@ async def price_loop():
 
         try:
 
-            market_open = is_market_open()
+            session_open = {s: is_session_open(s) for s in SESSIONS}
+            market_open = session_open[SESSION_EQUITY]
+            any_open = any(session_open.values())
 
-            # ----------------------------------------------------
-            # Auto square-off: when the market transitions from open
-            # to closed, close every open position and cancel resting
-            # orders so nothing is carried overnight.
-            # ----------------------------------------------------
-            if prev_market_open and not market_open:
+            if dhan_rest.enabled:
                 try:
-                    n = close_all_positions(db)
-                    if n:
-                        print(f"Auto square-off: closed {n} positions at close")
+                    await resolve_commodities(db)
                 except Exception as exc:
-                    print(f"Auto square-off failed: {exc}")
-            prev_market_open = market_open
+                    print(f"MCX futures lookup failed: {exc}")
 
             # ----------------------------------------------------
             # Real Dhan REST snapshot (works even when market is
@@ -1547,9 +1549,14 @@ async def price_loop():
                     else settings.dhan_poll_seconds
                 )
                 due = now - last_dhan_poll >= interval
-                if (market_open and due) or never_polled:
+                if (any_open and due) or never_polled:
                     last_dhan_poll = now
-                    for i, symbol in enumerate(UNDERLYINGS):
+                    symbols = [
+                        symbol for symbol, meta in UNDERLYINGS.items()
+                        if never_polled
+                        or session_open[session_for(meta["exchange"])]
+                    ]
+                    for i, symbol in enumerate(symbols):
                         # Space the underlyings' chain calls apart to
                         # respect Dhan's ~1 request / 3s option-chain limit.
                         if i > 0:
@@ -1559,7 +1566,11 @@ async def price_loop():
                                 db,
                                 dhan_rest,
                                 symbol,
-                                max_expiries=settings.dhan_expiries,
+                                max_expiries=(
+                                    COMMODITY_EXPIRIES
+                                    if UNDERLYINGS[symbol].get("commodity")
+                                    else settings.dhan_expiries
+                                ),
                                 is_live=tick_hub.is_live,
                             )
                             dhan_active = True
@@ -1574,7 +1585,7 @@ async def price_loop():
                 # Equities use a single batched quote call (its own, higher
                 # rate limit), so refresh them every cycle while the market
                 # is open, and once at startup to pull the last close.
-                if (market_open and not feed_live) or never_polled:
+                if (any_open and not feed_live) or never_polled:
                     try:
                         await ingest_equities(db, dhan_rest)
                         dhan_active = True
@@ -1601,7 +1612,8 @@ async def price_loop():
                 # owns this instrument's price (indices + equities are both
                 # pulled from Dhan when it's active).
                 frozen = (
-                    not market_open
+                    not session_open[session_for(instrument.exchange)]
+                    or instrument.asset_type == "commodity"
                     or (
                         dhan_active
                         and instrument.asset_type in ("index", "equity")
@@ -1636,6 +1648,23 @@ async def price_loop():
             match_pending_orders(db)
 
             db.commit()
+
+            # ----------------------------------------------------
+            # Auto square-off: no position is carried past its session's
+            # close. Checked on state, not on the open->closed edge, so a
+            # backend that was asleep or restarting at the close still
+            # squares off on its next loop.
+            # ----------------------------------------------------
+            for session, is_open in session_open.items():
+                if is_open or not open_positions_in_session(db, session):
+                    continue
+                try:
+                    n = close_all_positions(db, session=session)
+                    if n:
+                        print(f"Auto square-off ({session}): closed {n} positions")
+                except Exception as exc:
+                    db.rollback()
+                    print(f"Auto square-off failed ({session}): {exc}")
 
             # Hand prices written by the REST snapshot / demo paths to the
             # tick hub, and register any newly ingested option contracts
