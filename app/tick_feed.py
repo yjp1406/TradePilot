@@ -19,7 +19,7 @@ from sqlalchemy import update
 
 from .config import settings
 from .db import SessionLocal
-from .market_hours import is_market_open
+from .market_hours import is_any_market_open
 from .models import Instrument
 
 logger = logging.getLogger(__name__)
@@ -33,10 +33,12 @@ RESUBSCRIBE_SECONDS = 30.0
 SEND_TIMEOUT_SECONDS = 2.0
 LIVE_WINDOW_SECONDS = 20.0
 
-SEGMENT_BY_CODE = {0: "IDX_I", 1: "NSE_EQ", 2: "NSE_FNO", 4: "BSE_EQ", 8: "BSE_FNO"}
+SEGMENT_BY_CODE = {0: "IDX_I", 1: "NSE_EQ", 2: "NSE_FNO", 4: "BSE_EQ", 5: "MCX_COMM", 8: "BSE_FNO"}
 
 
 def feed_segment(asset_type: str | None, exchange: str | None) -> str | None:
+    if (exchange or "").upper() == "MCX":
+        return "MCX_COMM"
     bse = (exchange or "").upper() == "BSE"
     if asset_type == "index":
         return "IDX_I"
@@ -203,7 +205,7 @@ class TickHub:
     def _status_payload(self) -> dict:
         return {
             "type": "status",
-            "market_open": is_market_open(),
+            "market_open": is_any_market_open(),
             "feed_live": self.feed_live,
         }
 
