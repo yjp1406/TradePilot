@@ -912,7 +912,9 @@ class _StockPageState extends State<StockPage> {
             Text("Prev close ${money(prev)}",
                 style: const TextStyle(color: AppColors.textDim, fontSize: 13)),
             const SizedBox(height: 20),
-            if (const {"NIFTY", "BANKNIFTY", "SENSEX"}.contains(x["symbol"])) ...[
+            if (_isCommodity ||
+                const {"NIFTY", "BANKNIFTY", "SENSEX"}
+                    .contains(x["symbol"])) ...[
               const SizedBox(height: 16),
               SizedBox(
                 width: double.infinity,
@@ -940,46 +942,53 @@ class _StockPageState extends State<StockPage> {
               ),
             ],
             const Spacer(),
-            Row(children: [
-              Expanded(
-                child: SizedBox(
-                  height: 54,
-                  child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: AppColors.up,
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14)),
+            if (_isCommodity)
+              const Text(
+                  "MCX futures price. Trade its options from the option chain.",
+                  style: TextStyle(color: AppColors.textDim, fontSize: 13))
+            else
+              Row(children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 54,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppColors.up,
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14)),
+                      ),
+                      onPressed: () => _openOrder(c, "BUY"),
+                      child: const Text("BUY",
+                          style: TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.w700)),
                     ),
-                    onPressed: () => _openOrder(c, "BUY"),
-                    child: const Text("BUY",
-                        style: TextStyle(
-                            fontSize: 16, fontWeight: FontWeight.w700)),
                   ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: SizedBox(
-                  height: 54,
-                  child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: AppColors.down,
-                      shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14)),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: SizedBox(
+                    height: 54,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AppColors.down,
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14)),
+                      ),
+                      onPressed: () => _openOrder(c, "SELL"),
+                      child: const Text("SELL",
+                          style: TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.w700)),
                     ),
-                    onPressed: () => _openOrder(c, "SELL"),
-                    child: const Text("SELL",
-                        style: TextStyle(
-                            fontSize: 16, fontWeight: FontWeight.w700)),
                   ),
                 ),
-              ),
-            ]),
+              ]),
           ],
         ),
       ),
     );
   }
+
+  bool get _isCommodity => x["asset_type"] == "commodity";
 
   void _openOrder(BuildContext c, String side) {
     // Pass the latest live price into the order ticket.
