@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import HTTPException
 
 from .models import (
@@ -9,7 +11,7 @@ from .models import (
     OptionContract,
     User,
 )
-from .market_hours import is_market_open
+from .market_hours import is_exchange_open, session_for
 from .config import settings
 from .charges import compute_charges
 
@@ -156,10 +158,24 @@ def _resolve_option(db, instrument):
     )
 
 
+def _require_open(instrument):
+    if not is_exchange_open(instrument.exchange):
+        raise HTTPException(403, f"{instrument.exchange or 'NSE'} market is closed")
+
+
 def _validate_order(instrument, side, qty, option):
     """Shared validation for any order type. Returns normalized side."""
 
     side = side.upper()
+
+    # A commodity row shows its near-month futures price; futures trading is
+    # not modelled, so only its options can be traded.
+    if instrument.asset_type == "commodity":
+        raise HTTPException(
+            400,
+            f"{instrument.symbol} futures cannot be traded here; "
+            "trade its options from the option chain",
+        )
 
     if side not in ("BUY", "SELL"):
         raise HTTPException(400, "side must be BUY or SELL")
@@ -214,6 +230,7 @@ def _fill(
     option,
     order,
     margin=None,
+    force=False,
 ):
     """
     Apply a confirmed fill at `price`: move cash, update the signed
@@ -256,7 +273,9 @@ def _fill(
     available = user.virtual_cash - user.margin_used
 
     if side == "BUY":
-        if available < cash_amount + charge_total:
+        # A forced square-off closes the position even if it drives cash
+        # negative, as a broker's auto square-off would.
+        if not force and available < cash_amount + charge_total:
             raise HTTPException(400, "Insufficient available funds")
         user.virtual_cash -= cash_amount
     else:
@@ -354,8 +373,7 @@ def execute_market_order(
     bid (SELL) when a two-sided quote exists, else at last price.
     """
 
-    if not is_market_open():
-        raise HTTPException(403, "Market is closed")
+    _require_open(instrument)
 
     option = _resolve_option(db, instrument)
 
@@ -400,9 +418,6 @@ def execute_basket(db, user, legs):
     up with a half-filled strategy. Returns the list of filled Order rows.
     """
 
-    if not is_market_open():
-        raise HTTPException(403, "Market is closed")
-
     if not legs:
         raise HTTPException(400, "Basket has no legs")
 
@@ -415,6 +430,7 @@ def execute_basket(db, user, legs):
                     400, f"Instrument {leg['instrument_id']} not found"
                 )
 
+            _require_open(instrument)
             option = _resolve_option(db, instrument)
             side = _validate_order(
                 instrument, leg["side"], leg["quantity"], option
@@ -483,8 +499,7 @@ def place_pending_order(
 
     order_type = order_type.upper()
 
-    if not is_market_open():
-        raise HTTPException(403, "Market is closed")
+    _require_open(instrument)
 
     option = _resolve_option(db, instrument)
 
@@ -609,20 +624,26 @@ def match_pending_orders(db):
 
 
 
-def close_all_positions(db):
+def close_all_positions(db, session=None):
     """
-    Square off every open position for every user at the current last price,
-    and cancel any resting PENDING orders. Called once when the market
-    transitions from open to closed so no position is carried overnight.
+    Square off every open position (on `session`'s exchanges, or all when
+    None) at the current last price, and cancel its resting PENDING orders,
+    so nothing is carried past that session's close.
 
     Each square-off reuses the normal _fill path (cash, trade, notification),
     so realized P&L is booked at the closing price exactly as a manual close
-    would be.
+    would be. Each position is closed inside its own savepoint, so one that
+    fails never undoes the others.
     """
 
-    # Cancel resting orders first — they cannot fill once the market closes.
+    def in_session(instrument):
+        return session is None or session_for(instrument.exchange) == session
+
     pending = db.query(Order).filter_by(status="PENDING").all()
     for order in pending:
+        instrument = db.get(Instrument, order.instrument_id)
+        if instrument is None or not in_session(instrument):
+            continue
         order.status = "CANCELLED"
         db.add(
             Notification(
@@ -630,11 +651,12 @@ def close_all_positions(db):
                 title="Order cancelled at market close",
                 body=(
                     f"{order.order_type} {order.side} on "
-                    f"instrument {order.instrument_id} was cancelled "
+                    f"{instrument.symbol} was cancelled "
                     "because the market closed."
                 ),
             )
         )
+    db.commit()
 
     positions = (
         db.query(Position).filter(Position.quantity != 0).all()
@@ -643,7 +665,7 @@ def close_all_positions(db):
     closed = 0
     for position in positions:
         instrument = db.get(Instrument, position.instrument_id)
-        if not instrument:
+        if not instrument or not in_session(instrument):
             continue
         price = float(instrument.last_price or 0)
         # Fall back to last known values so an unpriced instrument (e.g. an
@@ -661,20 +683,23 @@ def close_all_positions(db):
         qty = abs(position.quantity)
         option = _resolve_option(db, instrument)
 
-        order = Order(
-            user_id=user.id,
-            instrument_id=instrument.id,
-            side=close_side,
-            quantity=qty,
-            order_type="MARKET",
-            status="FILLED",
-            fill_price=price,
-        )
-        db.add(order)
-        db.flush()
-
+        savepoint = db.begin_nested()
         try:
-            _fill(db, user, instrument, close_side, qty, price, option, order)
+            order = Order(
+                user_id=user.id,
+                instrument_id=instrument.id,
+                side=close_side,
+                quantity=qty,
+                order_type="MARKET",
+                status="FILLED",
+                fill_price=price,
+            )
+            db.add(order)
+            db.flush()
+            _fill(
+                db, user, instrument, close_side, qty, price, option, order,
+                force=True,
+            )
             db.add(
                 Notification(
                     user_id=user.id,
@@ -685,19 +710,31 @@ def close_all_positions(db):
                     ),
                 )
             )
+            savepoint.commit()
             closed += 1
-        except HTTPException:
-            # Should not happen for a square-off, but never let one bad
-            # position abort the whole sweep.
-            db.rollback()
+        except HTTPException as exc:
+            savepoint.rollback()
+            logging.getLogger(__name__).warning(
+                "Auto square-off skipped position %s: %s", position.id, exc.detail
+            )
 
     db.commit()
     if closed:
-        logger_msg = f"Auto square-off closed {closed} positions at market close"
-        import logging
-
-        logging.getLogger(__name__).info(logger_msg)
+        logging.getLogger(__name__).info(
+            "Auto square-off closed %d positions at market close", closed
+        )
     return closed
+
+
+def open_positions_in_session(db, session) -> bool:
+    rows = (
+        db.query(Instrument.exchange)
+        .join(Position, Position.instrument_id == Instrument.id)
+        .filter(Position.quantity != 0)
+        .distinct()
+        .all()
+    )
+    return any(session_for(exchange) == session for (exchange,) in rows)
 
 
 
