@@ -17,7 +17,7 @@ from .trading import (
 def _market_open(monkeypatch):
     # Engine tests exercise order logic, not trading-hours gating, so force
     # the market open regardless of the wall clock they happen to run at.
-    monkeypatch.setattr("app.trading.is_market_open", lambda: True)
+    monkeypatch.setattr("app.trading.is_exchange_open", lambda exchange: True)
 
 
 def _fresh_user(db, email):
@@ -193,7 +193,7 @@ def test_limit_buy_fills_when_price_drops():
 
 
 def test_market_order_rejected_when_closed(monkeypatch):
-    monkeypatch.setattr("app.trading.is_market_open", lambda: False)
+    monkeypatch.setattr("app.trading.is_exchange_open", lambda exchange: False)
     db = SessionLocal()
     user = _fresh_user(db, "engine6@test.local")
     inst = _equity(db)
